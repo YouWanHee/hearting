@@ -214,57 +214,68 @@ class PyYamlProbeTest(unittest.TestCase):
                 self.assertIn("-m pip install --user pyyaml", row["detail"])
 
 
-def _fake_proc(root, limit, processes):
-    """A stand-in /proc: the limit file, and per pid the number of inotify descriptors."""
+def _fake_proc(root, limit, processes, watch_limit=1000):
+    """A stand-in /proc: the limit files, and per pid the watches of each of its inotify descriptors."""
     sysctl = root / "sys" / "fs" / "inotify"
     sysctl.mkdir(parents=True)
     (sysctl / "max_user_instances").write_text(f"{limit}\n")
-    for pid, count in processes.items():
-        fds = root / str(pid) / "fd"
+    (sysctl / "max_user_watches").write_text(f"{watch_limit}\n")
+    for pid, watches in processes.items():
+        fds, infos = root / str(pid) / "fd", root / str(pid) / "fdinfo"
         fds.mkdir(parents=True)
-        for number in range(count):
+        infos.mkdir()
+        (root / str(pid) / "cmdline").write_bytes(b"/opt/program-%d\0--serve\0" % pid)
+        for number, count in enumerate(watches):
             (fds / str(number)).symlink_to("anon_inode:inotify")
-        (fds / str(count)).symlink_to("/dev/null")
+            (infos / str(number)).write_text("pos:\t0\nflags:\t02004000\n" + "inotify wd:1 ino:2 sdev:3\n" * count)
+        (fds / str(len(watches))).symlink_to("/dev/null")
     return root
 
 
 class InotifyWarningTest(unittest.TestCase):
-    """The limit is lowered in a stand-in /proc only; the host's own limit is never touched."""
+    """The limits are lowered in a stand-in /proc only; the host's own are never touched."""
 
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="inotify-proc-")))
 
     def test_over_80_percent_warns_and_counts_every_process(self):
-        row = verifier.inotify_warning(_fake_proc(self.root, 10, {101: 4, 102: 5}))
+        row, = verifier.inotify_warnings(_fake_proc(self.root, 10, {101: [0] * 4, 102: [0] * 5}))
         self.assertEqual((row["id"], row["ok"], row["warning"]), ("host.inotify-instances", True, True))
         self.assertIn("at least 9 of 10", row["detail"])
 
+    def test_watches_nearly_used_up_name_the_program_that_holds_the_most(self):
+        proc = _fake_proc(self.root, 10, {101: [3], 102: [60, 20]}, watch_limit=100)
+        row, = verifier.inotify_warnings(proc)
+        self.assertEqual((row["id"], row["ok"], row["warning"]), ("host.inotify-watches", True, True))
+        self.assertIn("at least 83 of 100 inotify watches", row["detail"])
+        self.assertIn("80 of them by /opt/program-102 (pid 102)", row["detail"])
+
     def test_exactly_80_percent_says_nothing(self):
-        self.assertIsNone(verifier.inotify_warning(_fake_proc(self.root, 10, {101: 8})))
+        self.assertEqual(verifier.inotify_warnings(_fake_proc(self.root, 10, {101: [10] * 8}, watch_limit=100)), [])
 
     def test_another_users_instances_are_not_counted(self):
-        proc = _fake_proc(self.root, 10, {101: 9})
+        proc = _fake_proc(self.root, 10, {101: [100] * 9}, watch_limit=100)
         with mock.patch.object(verifier.os, "getuid", return_value=os.getuid() + 1):
-            self.assertIsNone(verifier.inotify_warning(proc))
+            self.assertEqual(verifier.inotify_warnings(proc), [])
 
     def test_unreadable_process_is_left_out(self):
-        proc = _fake_proc(self.root, 10, {101: 9})
+        proc = _fake_proc(self.root, 10, {101: [0] * 9})
         (proc / "102").mkdir()  # no fd directory, like a process that has just exited
-        self.assertIn("at least 9 of 10", verifier.inotify_warning(proc)["detail"])
+        self.assertIn("at least 9 of 10", verifier.inotify_warnings(proc)[0]["detail"])
 
     def test_host_without_the_limit_file_says_nothing(self):
-        self.assertIsNone(verifier.inotify_warning(self.root))
+        self.assertEqual(verifier.inotify_warnings(self.root), [])
 
     def test_verify_prints_one_warning_line_only_when_nearly_full_and_keeps_its_exit(self):
         args = SimpleNamespace(runtimes=["claude"], target=None, scope="global", plugin=False)
         ok_config = {"ok": True, "status": "ok", "path": "x"}
-        real = verifier.inotify_warning
+        real = verifier.inotify_warnings
         results = []
         for name, used in (("full", 9), ("quiet", 2)):
-            proc = _fake_proc(self.root / name, 10, {101: used})
+            proc = _fake_proc(self.root / name, 10, {101: [0] * used})
             with ExitStack() as stack:
                 stack.enter_context(mock.patch.object(
-                    installer.verifier, "inotify_warning", side_effect=lambda: real(proc)))
+                    installer.verifier, "inotify_warnings", side_effect=lambda: real(proc)))
                 stack.enter_context(mock.patch.object(
                     installer.paths, "harness_state_dir", return_value=Path("/nonexistent/hearting-state")))
                 stack.enter_context(mock.patch.object(installer.verifier, "run", return_value=[]))

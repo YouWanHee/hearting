@@ -816,9 +816,7 @@ def cmd_verify(args):
     if gap:  # a warning: nothing else depends on the design tools
         all_checks.append({"id": "design-tools", "ok": True, "warning": True,
                            "detail": design_tools_install.line(gap)})
-    watches = verifier.inotify_warning()
-    if watches:
-        all_checks.append(watches)
+    all_checks.extend(verifier.inotify_warnings())
     lines = [("⚠" if c.get("warning") else "✓" if c["ok"] else "✗") + f" {c['id']} {c['detail']}"
              for c in all_checks]
     result = {"runtime": runtimes, "channel": "plugin" if args.plugin else "dev", "checks": all_checks,

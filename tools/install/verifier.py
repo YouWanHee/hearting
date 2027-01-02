@@ -110,20 +110,22 @@ def check_herdr_integration(runtime, source_root):
     return _check
 
 
-def inotify_warning(proc_root="/proc"):
-    """A warning row when this user holds more than 80% of the inotify instance limit, else None.
+def inotify_warnings(proc_root="/proc"):
+    """Warning rows for the inotify limits this user holds more than 80% of: instances and watches.
 
-    The kernel limits instances per user, so only this user's descriptors are counted.
-    Processes whose descriptors cannot be read are left out, hence "at least". A host
-    without the limit file (no inotify) says nothing.
+    The kernel limits both per user, so only this user's descriptors are counted. Processes
+    whose descriptors cannot be read are left out, hence "at least". A host without the limit
+    files (no inotify) says nothing. One program can use up the watches alone (an editor that
+    watches a large folder), so the row names the one with the most.
     """
     proc = Path(proc_root)
     try:
-        limit = int((proc / "sys/fs/inotify/max_user_instances").read_text())
+        limits = [int((proc / "sys/fs/inotify" / name).read_text())
+                  for name in ("max_user_instances", "max_user_watches")]
         processes = [entry for entry in proc.iterdir() if entry.name.isdigit()]
     except (OSError, ValueError):
-        return None
-    uid, used = os.getuid(), 0
+        return []
+    uid, instances, watches = os.getuid(), 0, {}
     for process in processes:
         try:
             if process.stat().st_uid != uid:
@@ -133,16 +135,34 @@ def inotify_warning(proc_root="/proc"):
             continue
         for descriptor in descriptors:
             try:
-                used += os.readlink(descriptor) == "anon_inode:inotify"
+                if os.readlink(descriptor) != "anon_inode:inotify":
+                    continue
+                instances += 1
+                lines = (process / "fdinfo" / descriptor.name).read_text().splitlines()
             except OSError:  # closed meanwhile
-                pass
-    if used * 5 <= limit * 4:
-        return None
-    return {
-        "id": "host.inotify-instances", "ok": True, "warning": True,
-        "detail": f"at least {used} of {limit} inotify instances in use (over 80%): new workers, "
-                  "windows and panels may fail to start; raise fs.inotify.max_user_instances",
-    }
+                continue
+            watches[process] = watches.get(process, 0) + sum(line.startswith("inotify ") for line in lines)
+    rows = []
+    if instances * 5 > limits[0] * 4:
+        rows.append({
+            "id": "host.inotify-instances", "ok": True, "warning": True,
+            "detail": f"at least {instances} of {limits[0]} inotify instances in use (over 80%): new workers, "
+                      "windows and panels may fail to start; raise fs.inotify.max_user_instances",
+        })
+    used = sum(watches.values())
+    if used * 5 > limits[1] * 4:
+        most = max(watches, key=watches.get)
+        try:
+            program = (most / "cmdline").read_bytes().split(b"\0")[0].decode(errors="replace")
+        except OSError:
+            program = ""
+        rows.append({
+            "id": "host.inotify-watches", "ok": True, "warning": True,
+            "detail": f"at least {used} of {limits[1]} inotify watches in use (over 80%), {watches[most]} of them by "
+                      f"{program or 'a program'} (pid {most.name}): windows and panels may not show new "
+                      "changes; let it watch fewer folders, or raise fs.inotify.max_user_watches",
+        })
+    return rows
 
 
 def run(runtime, driver):

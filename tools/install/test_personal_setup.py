@@ -286,6 +286,7 @@ class PersonalSetupTest(unittest.TestCase):
     def healthy_device(self):
         fine = {"ok": True, "status": "ok", "path": "x", "reading": "ok"}
         with mock.patch.object(installer.verifier, "run", return_value=[]), \
+                mock.patch.object(installer.verifier, "inotify_warnings", return_value=[]), \
                 mock.patch.object(installer.routing_config, "validate", return_value=fine), \
                 mock.patch.object(installer.report_bundle_config, "validate", return_value=fine), \
                 mock.patch.object(installer.user_config, "status", return_value=[fine]), \
