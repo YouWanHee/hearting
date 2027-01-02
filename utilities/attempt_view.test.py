@@ -574,7 +574,11 @@ class AttemptViewTests(unittest.TestCase):
             owner.write_text('{"type":"turn.completed"}\n')
             registry = root / "jobs.log"
             def save(status):
-                registry.write_text(f"2026\t{status}\trepo\t/tmp\towner\tattempt_id={attempt},harness=codex,worker_type=owner,log_file={owner}\n")
+                # A new file, as the registry does it: "done" is as long as "open", and written over
+                # it in the same clock tick it would go unseen and the follow would never end.
+                staged = root / "jobs.next"
+                staged.write_text(f"2026\t{status}\trepo\t/tmp\towner\tattempt_id={attempt},harness=codex,worker_type=owner,log_file={owner}\n")
+                staged.replace(registry)
             save("open")
             elapsed, closed = [0.0], [False]
             def tick(_):
